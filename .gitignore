@@ -1,0 +1,61 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Clang/C/C++ build products
+*.o
+*.obj
+*.lo
+*.slo
+*.d
+*.dSYM/
+*.su
+*.idb
+*.pdb
+*.ilk
+*.map
+*.exp
+*.lib
+*.a
+*.la
+*.lai
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.app/
+
+# Build and distribution output
+build/
+Build/
+bin/
+dist/
+
+# Compiler caches and coverage
+.cache/
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Xcode
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+
+#kdbxfiles
+*.kdbx
