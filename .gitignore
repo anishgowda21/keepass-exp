@@ -59,3 +59,7 @@ xcuserdata/
 
 #kdbxfiles
 *.kdbx
+
+# Added by cargo
+
+/target
