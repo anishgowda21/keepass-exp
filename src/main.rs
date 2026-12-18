@@ -5,6 +5,8 @@ use std::{
     process,
 };
 
+use sha2::{Digest, Sha256};
+
 const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
@@ -126,6 +128,13 @@ fn check_header(f: &mut impl Read) -> Result<(), String> {
 
     if major != 4 {
         return Err(format!("unsupported major version {major}"));
+    }
+    Ok(())
+}
+
+fn compare_sha256(raw: &[u8], hash: &[u8]) -> Result<(), String> {
+    if Sha256::digest(raw).as_slice() != hash {
+        return Err("header SHA-256 mismatch".into());
     }
     Ok(())
 }
@@ -252,7 +261,7 @@ fn run() -> Result<(), String> {
     let sha256 = read_bytes(&mut r, "header SHA-256")?;
     let hmac = read_bytes(&mut r, "header HMAC")?;
     let header = parse_header(&fields, data[..header_end].to_vec(), sha256, hmac)?;
-
+    compare_sha256(&header.raw, &header.sha256)?;
     println!("Cipher: {:?}", header.cipher);
     println!("Compression: {:?}", header.compression);
     println!("KDF: {:?}", header.kdf);
