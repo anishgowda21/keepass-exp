@@ -1,11 +1,16 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, File},
+    env, fs,
     io::{Cursor, Read},
     process,
 };
 
-use sha2::{Digest, Sha256};
+use argon2::{
+    Algorithm::{Argon2d, Argon2id},
+    Argon2, Params, Version,
+};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256, Sha512};
 
 const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
@@ -33,6 +38,7 @@ const ARGON2ID: [u8; 16] = [
 // BTreeMap keeps keys sorted, so fields print in ID order
 type Fields = BTreeMap<u8, Vec<u8>>;
 type VariantDict = HashMap<String, Vec<u8>>;
+type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug)]
 enum Cipher {
@@ -62,8 +68,8 @@ enum Kdf {
         variant: Argon2Variant,
         version: u32,
         salt: Vec<u8>,
-        iterations: u64,
-        memory: u64,
+        iterations: u32,
+        memory: u32,
         parallelism: u32,
     },
 }
@@ -78,6 +84,11 @@ struct Header {
     raw: Vec<u8>, // every header byte, signature 1 through end field
     sha256: [u8; 32],
     hmac: [u8; 32],
+}
+
+struct Keys {
+    cipher: [u8; 32],
+    hmac_base: [u8; 64],
 }
 
 /// Reads exactly N bytes; `what` is only used in the error message.
@@ -110,10 +121,8 @@ fn to_array<const N: usize>(value: Option<&Vec<u8>>, name: &str) -> Result<[u8; 
 fn check_signature(f: &mut impl Read, name: &str, expected: u32) -> Result<(), String> {
     let sig = u32::from_le_bytes(read_bytes(f, name)?);
     if sig != expected {
-        println!("{name}: {RED}invalid!!{RESET}");
         return Err(format!("invalid {name}"));
     }
-    println!("{name}: {GREEN}valid{RESET}");
     Ok(())
 }
 
@@ -122,9 +131,8 @@ fn check_header(f: &mut impl Read) -> Result<(), String> {
     check_signature(f, "Signature 2", 0xB54BFB67)?;
 
     // Version is a u32: low 16 bits = minor, high 16 bits = major
-    let minor = u16::from_le_bytes(read_bytes(f, "minor version")?);
+    let _minor = u16::from_le_bytes(read_bytes(f, "minor version")?);
     let major = u16::from_le_bytes(read_bytes(f, "major version")?);
-    println!("Version: {major}.{minor}");
 
     if major != 4 {
         return Err(format!("unsupported major version {major}"));
@@ -137,6 +145,70 @@ fn compare_sha256(raw: &[u8], hash: &[u8]) -> Result<(), String> {
         return Err("header SHA-256 mismatch".into());
     }
     Ok(())
+}
+
+fn compare_hmac256(keys: &Keys, raw: &[u8], hmac_hash: &[u8]) -> Result<(), String> {
+    let mut hasher512 = Sha512::new();
+    hasher512.update([0xff; 8]);
+    hasher512.update(keys.hmac_base);
+    let header_hmac_key = hasher512.finalize();
+
+    let mut mac = HmacSha256::new_from_slice(&header_hmac_key)
+        .map_err(|e| format!("invalid HMAC key: {e}"))?;
+    mac.update(raw);
+
+    mac.verify_slice(&hmac_hash)
+        .map_err(|_| "wrong password or corrupted header (HMAC mismatch)".into())
+}
+
+fn derive_keys(password: &str, header: &Header) -> Result<Keys, String> {
+    let composit_key = Sha256::digest(Sha256::digest(password));
+    let transformed: [u8; 32] = match &header.kdf {
+        Kdf::Argon2 {
+            variant,
+            version,
+            salt,
+            iterations,
+            memory,
+            parallelism,
+        } => {
+            let algo = match variant {
+                Argon2Variant::D => Argon2d,
+                Argon2Variant::Id => Argon2id,
+            };
+
+            let ver = match version {
+                16 => Version::V0x10,
+                19 => Version::V0x13,
+                _ => return Err("unsupported argon2 version.".into()),
+            };
+            let params = Params::new(memory / 1024, *iterations, *parallelism, Some(32))
+                .map_err(|e| format!("key transform error: {e}"))?;
+            let argon2 = Argon2::new(algo, ver, params);
+            let mut out = [0u8; 32];
+            argon2
+                .hash_password_into(&composit_key, salt, &mut out)
+                .map_err(|e| format!("key transform error: {e}"))?;
+            out
+        }
+        _ => return Err("AES-KDF not supported yet".into()),
+    };
+
+    let mut hasher256 = Sha256::new();
+    hasher256.update(&header.master_seed);
+    hasher256.update(&transformed);
+    let cipher_key = hasher256.finalize();
+
+    let mut hasher512 = Sha512::new();
+    hasher512.update(&header.master_seed);
+    hasher512.update(&transformed);
+    hasher512.update([1]);
+    let hmac_base_key = hasher512.finalize();
+
+    Ok(Keys {
+        cipher: cipher_key.into(),
+        hmac_base: hmac_base_key.into(),
+    })
 }
 
 fn read_fields(f: &mut impl Read) -> Result<Fields, String> {
@@ -198,8 +270,13 @@ fn parse_kdf(data: &[u8]) -> Result<Kdf, String> {
             },
             version: u32::from_le_bytes(to_array(d.get("V"), "Argon2 version")?),
             salt: d.get("S").ok_or("missing Argon2 salt")?.clone(),
-            iterations: u64::from_le_bytes(to_array(d.get("I"), "Argon2 iterations")?),
-            memory: u64::from_le_bytes(to_array(d.get("M"), "Argon2 memory")?),
+            iterations: u32::try_from(u64::from_le_bytes(to_array(
+                d.get("I"),
+                "Argon2 iterations",
+            )?))
+            .map_err(|_| "Argon2 iterations too large")?,
+            memory: u32::try_from(u64::from_le_bytes(to_array(d.get("M"), "Argon2 memory")?))
+                .map_err(|_| "Argon2 memory too large")?,
             parallelism: u32::from_le_bytes(to_array(d.get("P"), "Argon2 parallelism")?),
         }),
         _ => Err("unsupported KDF".into()),
@@ -250,7 +327,13 @@ fn parse_header(
 }
 
 fn run() -> Result<(), String> {
-    let path = "dummy.kdbx";
+    let args: Vec<String> = env::args().collect();
+    if args.len() != 3 {
+        return Err("usage: keepass-exp <file> <password>".into());
+    }
+
+    let path = &args[1];
+    let password = &args[2];
     let data = fs::read(path).map_err(|e| format!("cannot open {path}: {e}"))?;
     let mut r = Cursor::new(&data);
 
@@ -262,10 +345,9 @@ fn run() -> Result<(), String> {
     let hmac = read_bytes(&mut r, "header HMAC")?;
     let header = parse_header(&fields, data[..header_end].to_vec(), sha256, hmac)?;
     compare_sha256(&header.raw, &header.sha256)?;
-    println!("Cipher: {:?}", header.cipher);
-    println!("Compression: {:?}", header.compression);
-    println!("KDF: {:?}", header.kdf);
-    println!("Header size: {} bytes", header.raw.len());
+    let keys = derive_keys(password, &header)?;
+    compare_hmac256(&keys, &header.raw, &header.hmac)?;
+    println!("{GREEN}Password Ok{RESET}");
     Ok(())
 }
 
