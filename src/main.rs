@@ -1,66 +1,87 @@
-use std::{fs::File, io::Read, process};
+use std::{collections::BTreeMap, fs::File, io::Read, process};
 
-use crate::PrintColor::{GREEN, RED};
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const RESET: &str = "\x1b[0m";
 
-enum PrintColor {
-    RED,
-    GREEN,
+// BTreeMap keeps keys sorted, so fields print in ID order
+type Fields = BTreeMap<u8, Vec<u8>>;
+
+/// Reads exactly N bytes; `what` is only used in the error message.
+fn read_bytes<const N: usize>(f: &mut impl Read, what: &str) -> Result<[u8; N], String> {
+    let mut buf = [0u8; N];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("cannot read {what}: {e}"))?;
+    Ok(buf)
 }
 
-fn print_text(text: &str, color: PrintColor) {
-    match color {
-        RED => println!("\x1b[31m{}\x1b[0m", text),
-        GREEN => println!("\x1b[32m{}\x1b[0m", text),
+fn check_signature(f: &mut impl Read, name: &str, expected: u32) -> Result<(), String> {
+    let sig = u32::from_le_bytes(read_bytes(f, name)?);
+    if sig != expected {
+        println!("{name}: {RED}invalid!!{RESET}");
+        return Err(format!("invalid {name}"));
     }
+    println!("{name}: {GREEN}valid{RESET}");
+    Ok(())
 }
 
-fn check_header(f: &mut File) -> Result<(), String> {
-    let mut buf = [0u8; 4];
+fn check_header(f: &mut impl Read) -> Result<(), String> {
+    check_signature(f, "Signature 1", 0x9AA2D903)?;
+    check_signature(f, "Signature 2", 0xB54BFB67)?;
 
-    if let Err(err) = f.read_exact(&mut buf) {
-        return Err(format!("cannot read signature: {err}"));
+    // Version is a u32: low 16 bits = minor, high 16 bits = major
+    let minor = u16::from_le_bytes(read_bytes(f, "minor version")?);
+    let major = u16::from_le_bytes(read_bytes(f, "major version")?);
+    println!("Version: {major}.{minor}");
+
+    if major != 4 {
+        return Err(format!("unsupported major version {major}"));
     }
+    Ok(())
+}
 
-    print!("Signature 1: ");
-    if u32::from_le_bytes(buf) != 0x9AA2D903 {
-        print_text("invalid!!", PrintColor::RED);
-        return Err(format!("invalid signature"));
+fn read_fields(f: &mut impl Read) -> Result<Fields, String> {
+    let mut fields = Fields::new();
+
+    for _ in 0..64 {
+        let id = read_bytes::<1>(f, "field ID")?[0];
+        let len = u32::from_le_bytes(read_bytes(f, "field length")?);
+
+        if len > 1 << 20 {
+            return Err(format!("field {id} too large: {len} bytes"));
+        }
+
+        let mut data = vec![0u8; len as usize];
+        f.read_exact(&mut data)
+            .map_err(|e| format!("cannot read data of field {id}: {e}"))?;
+
+        if id == 0 {
+            if data != [0x0D, 0x0A, 0x0D, 0x0A] {
+                return Err("invalid end-of-header value".into());
+            }
+            return Ok(fields);
+        }
+        fields.insert(id, data);
     }
-    print_text("valid...", PrintColor::GREEN);
+    Err("too many header fields".into())
+}
 
-    if let Err(err) = f.read_exact(&mut buf) {
-        return Err(format!("cannot read signature: {err}"));
+fn run() -> Result<(), String> {
+    let path = "dummy.kdbx";
+    let mut f = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+
+    check_header(&mut f)?;
+    let fields = read_fields(&mut f)?;
+
+    for (id, data) in &fields {
+        println!("{id}: {} bytes", data.len());
     }
-
-    print!("Signature 2: ");
-    if u32::from_le_bytes(buf) != 0xB54BFB67 {
-        print_text("invalid!!", PrintColor::RED);
-        return Err(format!("invalid signature"));
-    }
-    print_text("valid...", PrintColor::GREEN);
-
-    if let Err(err) = f.read_exact(&mut buf) {
-        return Err(format!("cannot read version: {err}"));
-    }
-
-    let version = u32::from_le_bytes(buf);
-    let high = version >> 16 & 0xFFFF;
-    let low = version & 0xFFFF;
-
-    println!("Version: {high}.{low}");
-
-    return Ok(());
+    Ok(())
 }
 
 fn main() {
-    let kdbx_file = "dummy.kdbx";
-    let mut f = File::open(kdbx_file).unwrap_or_else(|err| {
-        eprintln!("Cannot open {} :{}", kdbx_file, err);
-        process::exit(1);
-    });
-
-    if let Err(err) = check_header(&mut f) {
-        eprintln!("{}", err);
+    if let Err(e) = run() {
+        eprintln!("{e}");
         process::exit(1);
     }
 }
