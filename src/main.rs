@@ -95,6 +95,12 @@ struct Keys {
     hmac_base: [u8; 64],
 }
 
+struct InnerHeader {
+    stream_cipher: u32,
+    stream_key: Vec<u8>,
+    binaries: Vec<(u8, Vec<u8>)>,
+}
+
 /// Reads exactly N bytes; `what` is only used in the error message.
 fn read_bytes<const N: usize>(f: &mut impl Read, what: &str) -> Result<[u8; N], String> {
     let mut buf = [0u8; N];
@@ -254,6 +260,42 @@ fn read_blocks(f: &mut impl Read, keys: &Keys) -> Result<Vec<u8>, String> {
     }
 }
 
+fn read_inner_header(f: &mut impl Read) -> Result<InnerHeader, String> {
+    let mut stream_cipher = None;
+    let mut stream_key = None;
+    let mut binaries = Vec::new();
+    loop {
+        let id = read_bytes::<1>(f, "inner header ID")?[0];
+        let mut data = read_sized(f, "inner header data", MAX_BLOCK_SIZE)?;
+
+        match id {
+            0 => break,
+            1 => {
+                stream_cipher = Some(u32::from_le_bytes(to_array(
+                    Some(&data),
+                    "inner stream cipher",
+                )?))
+            }
+            2 => stream_key = Some(data),
+            3 => {
+                if data.is_empty() {
+                    return Err("empty binary in inner header".into());
+                }
+
+                let flags = data.remove(0);
+                binaries.push((flags, data));
+            }
+            _ => return Err(format!("unsupported id {} in inner header", id)),
+        }
+    }
+
+    Ok(InnerHeader {
+        stream_cipher: stream_cipher.ok_or("missing inner stream cipher")?,
+        stream_key: stream_key.ok_or("missing inner stream key")?,
+        binaries,
+    })
+}
+
 fn parse_variant_dict(data: &[u8]) -> Result<VariantDict, String> {
     let mut r = data;
     let version = u16::from_le_bytes(read_bytes(&mut r, "variant dict version")?);
@@ -406,7 +448,12 @@ fn run() -> Result<(), String> {
     println!("{GREEN}Password Ok{RESET}");
     let ciphertext = read_blocks(&mut r, &keys)?;
     let plaintext = decrypt_payload(ciphertext, &header, &keys)?;
-    println!("{:02x?}", &plaintext[..16.min(plaintext.len())]);
+    let mut pt_cur = Cursor::new(&plaintext);
+    let inner_header = read_inner_header(&mut pt_cur)?;
+    let xml_start = pt_cur.position() as usize;
+    let xml = &plaintext[xml_start..];
+    fs::write("dump.xml", xml).map_err(|e| format!("cannot write dump: {e}"))?;
+    println!("dump.xml written..");
     Ok(())
 }
 

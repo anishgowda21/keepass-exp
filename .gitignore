@@ -60,6 +60,8 @@ xcuserdata/
 #kdbxfiles
 *.kdbx
 
-# Added by cargo
 
+# Added by cargo
 /target
+
+dump.xml
