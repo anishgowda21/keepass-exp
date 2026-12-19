@@ -16,7 +16,8 @@ const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
 
-const MAX_SIZE: u32 = 1 << 20;
+const MAX_HEADER_SIZE: u32 = 1 << 20;
+const MAX_BLOCK_SIZE: u32 = 64 << 20;
 
 // UUIDs from the KDBX spec
 const AES256: [u8; 16] = [
@@ -99,9 +100,9 @@ fn read_bytes<const N: usize>(f: &mut impl Read, what: &str) -> Result<[u8; N], 
     Ok(buf)
 }
 
-fn read_sized(f: &mut impl Read, what: &str) -> Result<Vec<u8>, String> {
+fn read_sized(f: &mut impl Read, what: &str, max_size: u32) -> Result<Vec<u8>, String> {
     let len = u32::from_le_bytes(read_bytes(f, what)?);
-    if len > MAX_SIZE {
+    if len > max_size {
         return Err(format!("{what} too large: {len} bytes"));
     }
 
@@ -147,18 +148,19 @@ fn compare_sha256(raw: &[u8], hash: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn compare_hmac256(keys: &Keys, raw: &[u8], hmac_hash: &[u8]) -> Result<(), String> {
-    let mut hasher512 = Sha512::new();
-    hasher512.update([0xff; 8]);
-    hasher512.update(keys.hmac_base);
-    let header_hmac_key = hasher512.finalize();
+fn verify_hmac(keys: &Keys, index: u64, parts: &[&[u8]], stored: &[u8]) -> Result<(), String> {
+    let mut hasher = Sha512::new();
+    hasher.update(index.to_le_bytes());
+    hasher.update(keys.hmac_base);
+    let key = hasher.finalize();
 
-    let mut mac = HmacSha256::new_from_slice(&header_hmac_key)
-        .map_err(|e| format!("invalid HMAC key: {e}"))?;
-    mac.update(raw);
+    let mut mac = HmacSha256::new_from_slice(&key).map_err(|e| format!("invalid HMAC key: {e}"))?;
 
-    mac.verify_slice(&hmac_hash)
-        .map_err(|_| "wrong password or corrupted header (HMAC mismatch)".into())
+    for part in parts {
+        mac.update(part);
+    }
+
+    mac.verify_slice(stored).map_err(|_| "HMAC mismatch".into())
 }
 
 fn derive_keys(password: &str, header: &Header) -> Result<Keys, String> {
@@ -216,7 +218,7 @@ fn read_fields(f: &mut impl Read) -> Result<Fields, String> {
 
     for _ in 0..64 {
         let id = read_bytes::<1>(f, "field ID")?[0];
-        let data = read_sized(f, "field data")?;
+        let data = read_sized(f, "field data", MAX_HEADER_SIZE)?;
 
         if id == 0 {
             if data != [0x0D, 0x0A, 0x0D, 0x0A] {
@@ -229,6 +231,27 @@ fn read_fields(f: &mut impl Read) -> Result<Fields, String> {
     }
     Err("too many header fields".into())
 }
+
+fn read_blocks(f: &mut impl Read, keys: &Keys) -> Result<Vec<u8>, String> {
+    let mut ciphertext = Vec::new();
+    let mut index = 0;
+    loop {
+        let hmac = read_bytes::<32>(f, "hmac-sha256")?;
+        let mut data = read_sized(f, "Block data", MAX_BLOCK_SIZE)?;
+        let size = (data.len() as u32).to_le_bytes();
+        verify_hmac(keys, index, &[&index.to_le_bytes(), &size, &data], &hmac)
+            .map_err(|_| format!("block {index} is corrupted"))?;
+
+        if data.is_empty() {
+            return Ok(ciphertext);
+        }
+
+        ciphertext.append(&mut data);
+        index += 1;
+    }
+}
+
+
 
 fn parse_variant_dict(data: &[u8]) -> Result<VariantDict, String> {
     let mut r = data;
@@ -245,10 +268,10 @@ fn parse_variant_dict(data: &[u8]) -> Result<VariantDict, String> {
             return Ok(dict);
         }
 
-        let name = String::from_utf8(read_sized(&mut r, "variant name")?)
+        let name = String::from_utf8(read_sized(&mut r, "variant name", MAX_HEADER_SIZE)?)
             .map_err(|e| format!("invalid variant name: {e}"))?;
 
-        let value = read_sized(&mut r, "variant value")?;
+        let value = read_sized(&mut r, "variant value", MAX_HEADER_SIZE)?;
         dict.insert(name, value);
     }
 }
@@ -346,8 +369,10 @@ fn run() -> Result<(), String> {
     let header = parse_header(&fields, data[..header_end].to_vec(), sha256, hmac)?;
     compare_sha256(&header.raw, &header.sha256)?;
     let keys = derive_keys(password, &header)?;
-    compare_hmac256(&keys, &header.raw, &header.hmac)?;
+    verify_hmac(&keys, u64::MAX, &[&header.raw], &header.hmac)
+        .map_err(|_| "wrong password or corrupted header")?;
     println!("{GREEN}Password Ok{RESET}");
+    let ciphertext = read_blocks(&mut r, &keys);
     Ok(())
 }
 
