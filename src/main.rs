@@ -5,10 +5,12 @@ use std::{
     process,
 };
 
+use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use argon2::{
     Algorithm::{Argon2d, Argon2id},
     Argon2, Params, Version,
 };
+use flate2::read::GzDecoder;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
@@ -40,6 +42,7 @@ const ARGON2ID: [u8; 16] = [
 type Fields = BTreeMap<u8, Vec<u8>>;
 type VariantDict = HashMap<String, Vec<u8>>;
 type HmacSha256 = Hmac<Sha256>;
+type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
 #[derive(Debug)]
 enum Cipher {
@@ -251,8 +254,6 @@ fn read_blocks(f: &mut impl Read, keys: &Keys) -> Result<Vec<u8>, String> {
     }
 }
 
-
-
 fn parse_variant_dict(data: &[u8]) -> Result<VariantDict, String> {
     let mut r = data;
     let version = u16::from_le_bytes(read_bytes(&mut r, "variant dict version")?);
@@ -304,6 +305,37 @@ fn parse_kdf(data: &[u8]) -> Result<Kdf, String> {
         }),
         _ => Err("unsupported KDF".into()),
     }
+}
+
+fn decrypt_payload(mut data: Vec<u8>, header: &Header, keys: &Keys) -> Result<Vec<u8>, String> {
+    let decrypted = match header.cipher {
+        Cipher::Aes256 => {
+            let dec = Aes256CbcDec::new_from_slices(&keys.cipher, &header.iv)
+                .map_err(|e| format!("decreptor init error: {e}"))?;
+            let plain_len = dec
+                .decrypt_padded::<Pkcs7>(&mut data)
+                .map_err(|_| "decryption failed (bad padding)")?
+                .len();
+
+            data.truncate(plain_len);
+
+            data
+        }
+        _ => return Err("CHACHA20 is not supported yet".into()),
+    };
+
+    let pt: Vec<u8> = match header.compression {
+        Compression::Gzip => {
+            let mut d = GzDecoder::new(&decrypted[..]);
+            let mut out = Vec::new();
+            d.read_to_end(&mut out)
+                .map_err(|e| format!("gzip decode error: {e}"))?;
+            out
+        }
+        Compression::None => decrypted,
+    };
+
+    Ok(pt)
 }
 
 fn parse_header(
@@ -372,7 +404,9 @@ fn run() -> Result<(), String> {
     verify_hmac(&keys, u64::MAX, &[&header.raw], &header.hmac)
         .map_err(|_| "wrong password or corrupted header")?;
     println!("{GREEN}Password Ok{RESET}");
-    let ciphertext = read_blocks(&mut r, &keys);
+    let ciphertext = read_blocks(&mut r, &keys)?;
+    let plaintext = decrypt_payload(ciphertext, &header, &keys)?;
+    println!("{:02x?}", &plaintext[..16.min(plaintext.len())]);
     Ok(())
 }
 
